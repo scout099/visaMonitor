@@ -23,14 +23,60 @@ jobs:
               raise SystemExit("Missing VISA_NTFY_TOPIC")
           cities = {}
           issues = []
+          def fail(reason):
+              msg = "抓取失败，无法判断是否有号。原因：" + reason
+              print(msg, flush=True)
+              m.push("Visa test - CHECK", msg, priority="default")
+              raise SystemExit(1)
+
+          def inspect_page(browser):
+              page = m._new_page(browser)
+              codes = []
+              def record(response):
+                  if response.request.resource_type == "document":
+                      codes.append(response.status)
+              page.on("response", record)
+              try:
+                  return m.render_and_extract(page, m.TODAY)
+              except RuntimeError as exc:
+                  if str(exc) != "timeout":
+                      raise
+                  status = str(codes[0]) if codes else "无响应"
+                  info = "timeout，主页面 " + status
+                  try:
+                      snapshot = page.evaluate(m.EXTRACT_JS)
+                      has_f1 = page.evaluate("() => document.body.innerText.includes('F-1')")
+                  except Exception:
+                      raise RuntimeError(info + "，页面无法读取") from None
+                  if not snapshot.get("cities"):
+                      raise RuntimeError(info + "，未识别到领区卡片")
+                  print("timeout: cards found, F-1 present:", has_f1)
+                  if not has_f1 and any(r["dates"] for c in snapshot["cities"] for r in c["rows"]):
+                      issues.append("timeout，已读取部分日期但未检测到 F-1")
+                      return snapshot
+                  raise RuntimeError(info + "，页面数据未就绪")
+
+          def probe():
+              from playwright.sync_api import sync_playwright
+              with sync_playwright() as p:
+                  browser = p.chromium.launch(headless=True, args=["--no-sandbox"])
+                  try:
+                      return inspect_page(browser)
+                  finally:
+                      browser.close()
+
           try:
-              data = m.scrape(m.TODAY)
+              data = probe()
               if data.get("error"):
-                  issues.append(str(data["error"])[:100])
-              else:
-                  cities = m._cities_index(data)
+                  fail(str(data["error"])[:100])
+              cities = m._cities_index(data)
+          except RuntimeError as exc:
+              reason = str(exc)
+              if reason == "cloudflare":
+                  fail("cloudflare，网站返回验证或限流页面")
+              fail(reason if reason.startswith("timeout") else "RuntimeError，网页运行异常")
           except Exception as exc:
-              issues.append(type(exc).__name__)
+              fail(type(exc).__name__)
           lines = ["测试汇总（每类显示最早日期，紧急号单列）"]
           total = 0
           for city in ["北京","上海","广州","沈阳","武汉"]:
