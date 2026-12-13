@@ -1,0 +1,66 @@
+name: Visa smoke test
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    container:
+      image: mcr.microsoft.com/playwright/python:v1.61.0-noble
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install --break-system-packages -r requirements.txt
+      - name: Check five cities and send one summary
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: /ms-playwright
+          VISA_NTFY_TOPIC: ${{ secrets.VISA_NTFY_TOPIC }}
+          TZ: Asia/Shanghai
+        run: |
+          python - <<'PY'
+          import monitor as m
+          if not m.NTFY_TOPIC:
+              raise SystemExit("Missing VISA_NTFY_TOPIC")
+          cities = {}
+          issues = []
+          try:
+              data = m.scrape(m.TODAY)
+              if data.get("error"):
+                  issues.append(str(data["error"])[:100])
+              else:
+                  cities = m._cities_index(data)
+          except Exception as exc:
+              issues.append(type(exc).__name__)
+          lines = ["测试汇总（每类显示最早日期，紧急号单列）"]
+          total = 0
+          for city in ["北京","上海","广州","沈阳","武汉"]:
+              if city not in cities:
+                  lines.append(city + "：未读到领区")
+                  issues.append(city)
+                  continue
+              card = cities[city]
+              groups = {}
+              for row in card["rows"]:
+                  label = row["badge"] + ("(紧急)" if row.get("emergency") else "")
+                  dates = groups.setdefault(label, set())
+                  for chip in row["dates"]:
+                      try:
+                          dates.add(m.parse_cn_date(chip, m.TODAY))
+                      except ValueError:
+                          issues.append(city + " 日期解析异常")
+              total += sum(map(len, groups.values()))
+              if str(card["count"]) != "0" and not any(groups.values()):
+                  issues.append(city + " 页面有号但未解析出日期")
+              items = [k + " " + (min(v).isoformat() if v else "无日期") for k,v in sorted(groups.items())]
+              lines.append(city + "：" + ("，".join(items) or "未识别到签证行"))
+          if not total:
+              issues.append("未解析到任何日期")
+          if issues:
+              lines.insert(1, "需检查：" + "，".join(dict.fromkeys(issues)))
+          body = "\n".join(lines)
+          print(body, flush=True)
+          m.push("Visa test - " + ("CHECK" if issues else "OK"), body, priority="default")
+          if issues:
+              raise SystemExit("Incomplete data, see summary")
+          PY
+
